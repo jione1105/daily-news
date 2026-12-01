@@ -1,8 +1,11 @@
 """국제곡물 일일시황 아카이브 (Streamlit)
 
 매 영업일 07:17 Claude 예약 작업이 Supabase(리포트 보관 DB)에 저장한 일일시황리포트를
-정식 리포트 형태로 보여준다. 이 앱은 읽기만 한다.
+정식 리포트 형태로 보여준다. 금요일에는 그 주 일일리포트를 요약한 주간시황리포트(보고팀)도 보여준다.
+이 앱은 읽기만 한다.
 """
+
+from __future__ import annotations
 
 import datetime as dt
 import html
@@ -76,6 +79,19 @@ def fetch_report(report_date: str) -> dict | None:
   rep["report_articles"] = sorted(rep.get("report_articles") or [], key=lambda a: a.get("article_no") or 0)
   rep["report_events"] = sorted(rep.get("report_events") or [], key=lambda e: e.get("id") or 0)
   return rep
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_weeks() -> list:
+  return _get(
+      "weekly_reports",
+      {
+          "select": "week_start,week_end,title,summary,body_md,daily_dates,missing_dates",
+          "status": "eq.published",
+          "order": "week_start.desc",
+          "limit": "200",
+      },
+  )
 
 
 # ── 정식 리포트 만들기 ───────────────────────────────────────────────
@@ -272,11 +288,108 @@ def report_html(rep: dict) -> str:
 </article><script>{REPORT_JS}</script></body></html>"""
 
 
+# ── 주간시황리포트 (보고팀) ─────────────────────────────────────────
+
+def inline_weekly(t: str) -> str:
+  h = esc(t)
+  h = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", h)
+  h = re.sub(
+      r"\[([^\]]+)\]\((https://[^)\s]+)\)",
+      lambda m: f'<a href="{m.group(2)}" target="_blank" rel="noopener noreferrer">{m.group(1)}</a>',
+      h,
+  )
+  # 근거 일일리포트 날짜 [12/01] → 작은 날짜 표시
+  h = re.sub(r"\[(\d{1,2}/\d{1,2})\]", r'<span class="dtag">\1</span>', h)
+  h = re.sub(r'((?:<span class="dtag">[^<]+</span>)+)([.,)]?)', r'<span class="cg">\1\2</span>', h)
+  return h
+
+
+def render_weekly_body(body: str | None) -> str:
+  """주간 본문 마크다운을 그린다. 내부 기록(검수) 절은 건너뛴다."""
+  out, lines, i = [], (body or "").splitlines(), 0
+  skip = False
+  while i < len(lines):
+    l = lines[i]
+    if l.startswith("# "):
+      i += 1
+      continue
+    if l.startswith("## "):
+      skip = "검수" in l
+      if not skip:
+        out.append(f"<h2>{esc(l[3:].strip())}</h2>")
+      i += 1
+      continue
+    if skip:
+      i += 1
+      continue
+    if l.startswith("### "):
+      out.append(f"<h3>{esc(l[4:].strip())}</h3>")
+      i += 1
+      continue
+    if l.startswith("|"):
+      block = []
+      while i < len(lines) and lines[i].startswith("|"):
+        block.append(lines[i])
+        i += 1
+      head = cells(block[0])
+      rows = [cells(b) for b in block[1:] if not re.match(r"^\|\s*-", b)]
+      th = "".join(f"<th>{esc(h)}</th>" for h in head)
+      trs = "".join("<tr>" + "".join(f"<td>{inline_weekly(c)}</td>" for c in row) + "</tr>" for row in rows)
+      out.append(f"<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>")
+      continue
+    if re.match(r"^\s*- ", l):
+      items = []
+      while i < len(lines) and re.match(r"^\s*- ", lines[i]):
+        text = re.sub(r"^\s*- ", "", lines[i])
+        items.append(f"<li>{inline_weekly(text)}</li>")
+        i += 1
+      out.append(f"<ul>{''.join(items)}</ul>")
+      continue
+    if l.strip():
+      out.append(f"<p>{inline_weekly(l)}</p>")
+    i += 1
+  return "".join(out)
+
+
+def md_short(d: str) -> str:
+  y, m, dd = (int(x) for x in d.split("-"))
+  return f"{m:02d}/{dd:02d}({WD[dt.date(y, m, dd).weekday()]})"
+
+
+def week_label(w: dict) -> str:
+  m = re.search(r"(\d{1,2}월 \d주차)", w.get("title") or "")
+  name = m.group(1) if m else w["week_start"]
+  return f"{name} ({w['week_start'][5:].replace('-', '/')}~{w['week_end'][5:].replace('-', '/')})"
+
+
+def weekly_html(w: dict) -> str:
+  summary = "".join(f"<li>{inline_weekly(s)}</li>" for s in (w.get("summary") or []))
+  used = sorted(w.get("daily_dates") or [])
+  missing = sorted(w.get("missing_dates") or [])
+  scope = f"대상: {md_short(w['week_start'])} ~ {md_short(w['week_end'])} 일일시황리포트 {len(used)}건"
+  if missing:
+    scope += " · 휴간 " + ", ".join(md_short(d) for d in missing)
+  return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><style>{REPORT_CSS}
+.dtag {{ display: inline-block; font-size: 11px; line-height: 1.5; padding: 0 5px; margin: 0 1px; border-radius: 4px; background: #E2EBF5; color: #1E3E62; vertical-align: 2px; }}
+</style></head><body>
+<article class="paper">
+  <div class="mast"><span>국제곡물 AI 리서치실 · 주간시황</span><span>{esc(w['week_start'])} ~ {esc(w['week_end'])}</span></div>
+  <h1>{esc(w.get('title'))}</h1>
+  <p class="issuer">{esc(scope)} · 매주 금요일 발간</p>
+  <section class="summary"><h2>이번 주 요약</h2><ol>{summary}</ol></section>
+  {render_weekly_body(w.get('body_md'))}
+</article></body></html>"""
+
+
 # ── 화면 ─────────────────────────────────────────────────────────────
 if "nav_mode" not in st.session_state:
   st.session_state.nav_mode = "Daily"
 if "selected_date" not in st.session_state:
   st.session_state.selected_date = st.query_params.get("date")
+if "selected_week" not in st.session_state:
+  st.session_state.selected_week = st.query_params.get("week")
+  if st.session_state.selected_week:
+    st.session_state.nav_mode = "Weekly"
 
 st.sidebar.title("📅 리포트 아카이브")
 col1, col2 = st.sidebar.columns(2)
@@ -291,8 +404,29 @@ with col2:
 st.sidebar.markdown("---")
 
 if st.session_state.nav_mode == "Weekly":
-  st.title("🌾 국제곡물 주간시황")
-  st.info("주간시황리포트는 아직 발간 전입니다. 금요일 주간 리포트 작업을 시작하면 여기에 쌓입니다.")
+  try:
+    weeks = fetch_weeks()
+  except Exception:
+    st.title("🌾 국제곡물 주간시황")
+    st.error("주간 리포트 목록을 불러오지 못했습니다. 잠시 뒤 새로고침해 주세요.")
+    st.stop()
+  if not weeks:
+    st.sidebar.warning("등록된 주간 리포트가 없습니다.")
+    st.title("🌾 국제곡물 주간시황")
+    st.info("아직 발간된 주간시황리포트가 없습니다. 매주 금요일 오전, 그 주 일일리포트를 요약해 올라옵니다.")
+    st.stop()
+  week_keys = [w["week_start"] for w in weeks]
+  if st.session_state.selected_week not in week_keys:
+    st.session_state.selected_week = week_keys[0]
+  st.sidebar.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
+  for w in weeks:
+    k = w["week_start"]
+    if st.sidebar.button(f"📌  {week_label(w)}", key=f"btn_weekly_{k}", type="primary" if k == st.session_state.selected_week else "secondary", use_container_width=True):
+      st.session_state.selected_week = k
+      st.query_params["week"] = k
+      st.rerun()
+  cur_w = next(w for w in weeks if w["week_start"] == st.session_state.selected_week)
+  components.html(weekly_html(cur_w), height=1400, scrolling=True)
   st.stop()
 
 try:
